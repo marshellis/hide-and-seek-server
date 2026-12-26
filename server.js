@@ -3,7 +3,10 @@
 // The room's host (first player in) runs the game simulation and bots; everyone else sends
 // their own position + shots to the host and receives snapshots back.
 const { WebSocketServer } = require('ws');
-const { identify } = require('./pass');
+const { identify, watchPass } = require('./kit/pass');
+const { health, queryOf, send: sendTo, protect, listen } = require('./kit/server');
+
+const ROOM = 'hide-and-seek';   // the room name the game asks for a pass with
 
 const PORT = process.env.PORT || 8080;
 const LOBBY_MS = 10000;   // wait this long after someone clicks Play so more players can join
@@ -16,7 +19,7 @@ function getRoom(name) {
   if (!rooms.has(name)) rooms.set(name, { name, players: new Map(), hostId: null, phase: 'lobby', startAt: 0, timer: null, inGame: new Set(), counter: 0 });
   return rooms.get(name);
 }
-const send = (p, msg) => { if (p.ws.readyState === 1) p.ws.send(JSON.stringify(msg)); };
+const send = (p, msg) => sendTo(p.ws, msg);
 const broadcast = (r, msg, exceptId) => r.players.forEach(p => { if (p.id !== exceptId) send(p, msg); });
 const toGame = (r, msg, exceptId) => r.players.forEach(p => { if (p.id !== exceptId && r.inGame.has(p.id)) send(p, msg); });
 const profile = p => ({ id: p.id, name: p.name, hex: p.hex, shape: p.shape });
@@ -40,27 +43,28 @@ function backToLobby(r) {
 }
 
 const http = require('http');
-const httpServer = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ok":true}'); });   // /health for Fly
-const wss = new WebSocketServer({ server: httpServer });
+const httpServer = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(health(wss.clients.size))); });   // /health
+const wss = new WebSocketServer({ server: httpServer, maxPayload: 64 * 1024 });
+protect(wss);
 httpServer.listen(PORT);
 wss.on('connection', (ws, req) => {
-  const url = new URL(req.url, 'http://x');
-  const r = getRoom((url.searchParams.get('room') || 'public').slice(0, 24));
-  if (r.players.size >= MAX_PLAYERS) { ws.send(JSON.stringify({ type: 'full' })); ws.close(); return; }
-  const who = identify(url.searchParams.get('pass'));
-  if (!who) { ws.send(JSON.stringify({ type: 'signin' })); ws.close(); return; }
-  const p = { id: 'p' + nextId++, ws, name: who.name || 'Player ' + (++r.counter), hex: 0x2f6fe0, shape: 'Bean' };
+  const query = queryOf(req);
+  const who = identify(query.get('pass'), process.env, undefined, { room: ROOM });
+  if (!who) { sendTo(ws, { type: 'signin' }); ws.close(4001, 'pass required'); return; }   // only when GAME_PASS_REQUIRED=1
+  const r = getRoom((query.get('room') || 'public').slice(0, 24));
+  if (r.players.size >= MAX_PLAYERS) { sendTo(ws, { type: 'full' }); ws.close(); return; }
+  const p = { id: 'p' + nextId++, ws, name: who.verified ? who.name : 'Player ' + (++r.counter), hex: 0x2f6fe0, shape: 'Bean' };
   // A Marshellis pass carries the parent's play-time limit: when it runs out the connection closes.
-  if (who.expiresAt) setTimeout(() => { try { ws.send(JSON.stringify({ type: 'timeup' })); ws.close(4003); } catch {} }, Math.max(0, who.expiresAt * 1000 - Date.now()));
+  const watch = watchPass(ws, who, { room: ROOM, secret: process.env.GAME_PASS_SECRET });
   r.players.set(p.id, p);
   if (!r.hostId) r.hostId = p.id;
   send(p, { type: 'welcome', id: p.id });
   sendLobby(r);
 
-  ws.on('message', raw => {
-    let m; try { m = JSON.parse(raw); } catch { return; }
+  listen(ws, {}, m => {
     const isHost = p.id === r.hostId;
     switch (m.type) {
+      case 'renew': watch.renew(m.pass); break;   // a fresh pass while playing
       case 'join':
         if (typeof m.hex === 'number') p.hex = m.hex;
         if (typeof m.shape === 'string') p.shape = m.shape.slice(0, 12);

@@ -1,14 +1,14 @@
 name: Deploy to Fly.io
+
+# Everything is in marshellis/room-kit: a pull request is tested; main is tested, deployed when nobody is playing, and checked live.
 on:
+  pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
-  workflow_dispatch:
+    paths-ignore: ['**.md']
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+  server:
+    uses: marshellis/room-kit/.github/workflows/server.yml@main
+    permissions: { contents: write }
+    secrets: { FLY_API_TOKEN: "${{ secrets.FLY_API_TOKEN }}" }
